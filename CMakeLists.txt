@@ -33,9 +33,10 @@ set(NEOETER_PACKAGES
 
 foreach(_package IN LISTS NEOETER_PACKAGES)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/${_package}/CMakeLists.txt")
-        # One binary directory per role/subpackage; keeps the build tree free of
-        # the historic package names.
-        add_subdirectory("src/${_package}" "${CMAKE_BINARY_DIR}/src/${_package}")
+        # One binary directory per role/subpackage, namespaced by repository:
+        # the client also has a "script" package and the shared
+        # build/src/<package> convention would collide.
+        add_subdirectory("src/${_package}" "${CMAKE_BINARY_DIR}/src/neoeter/${_package}")
     else()
         message(STATUS "Neoeter: src/${_package} not imported yet")
     endif()
