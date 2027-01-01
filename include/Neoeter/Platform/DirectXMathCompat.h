@@ -102,6 +102,12 @@ typedef DWORD D3DCOLOR;
 #define D3DCLEAR_ZBUFFER 0x00000002L
 #define D3DCLEAR_STENCIL 0x00000004L
 
+// D3DRS_COLORWRITEENABLE channel bits (D3D9 values)
+#define D3DCOLORWRITEENABLE_RED 0x00000001L
+#define D3DCOLORWRITEENABLE_GREEN 0x00000002L
+#define D3DCOLORWRITEENABLE_BLUE 0x00000004L
+#define D3DCOLORWRITEENABLE_ALPHA 0x00000008L
+
 // D3DFVF Flags
 #define D3DFVF_XYZ 0x002
 #define D3DFVF_XYZRHW 0x004
@@ -334,7 +340,8 @@ typedef enum _D3DRENDERSTATETYPE
 	D3DRS_INDEXEDVERTEXBLENDENABLE = 167,
 	D3DRS_COLORWRITEENABLE = 168,
 	D3DRS_TWEENFACTOR = 170,
-	D3DRS_BLENDOP = 171
+	D3DRS_BLENDOP = 171,
+	D3DRS_SCISSORTESTENABLE = 174
 } D3DRENDERSTATETYPE;
 
 typedef enum _D3DTEXTURESTAGESTATETYPE
@@ -2092,7 +2099,7 @@ class IDirect3DTexture9 : public IDirect3DBaseTexture9
 		RenderHandle GetTextureHandle();
 		HRESULT LockRect(UINT Level, D3DLOCKED_RECT* pLockedRect, const RECT* pRect, DWORD Flags);
 		HRESULT UnlockRect(UINT Level);
-		void UploadToBackend();
+		bool UploadToBackend();
 		void Fill(const DWORD color);
 		INT GetPitch(UINT Level = 0) const;
 		size_t GetLevelDataSize(UINT Level) const;
@@ -2100,7 +2107,7 @@ class IDirect3DTexture9 : public IDirect3DBaseTexture9
 		HRESULT GetSurfaceLevel(UINT Level, IDirect3DSurface9** ppSurfaceLevel);
 
 	private:
-		void UploadLevelToBackend(UINT level, const BYTE* pBytes, size_t dataSize);
+		bool UploadLevelToBackend(UINT level, const BYTE* pBytes, size_t dataSize);
 
 		UINT m_width;
 		UINT m_height;
@@ -2304,6 +2311,20 @@ class IDirect3DDevice9 : public IDirect3DResource9
 			if (pViewport) *pViewport = m_viewport;
 			return S_OK;
 		}
+		// D3D9 scissor rect (D3DRS_SCISSORTESTENABLE enables it). The rect is
+		// carried to the backend in the same target convention as the viewport.
+		HRESULT SetScissorRect(const RECT* pRect)
+		{
+			if (!pRect) return E_INVALIDARG;
+			m_scissorRect = *pRect;
+			return S_OK;
+		}
+		HRESULT GetScissorRect(RECT* pRect)
+		{
+			if (!pRect) return E_INVALIDARG;
+			*pRect = m_scissorRect;
+			return S_OK;
+		}
 		HRESULT SetMaterial(const D3DMATERIAL9* pMaterial)
 		{
 			if (pMaterial) m_material = *pMaterial;
@@ -2472,6 +2493,10 @@ class IDirect3DDevice9 : public IDirect3DResource9
 		float m_fogDensity;
 		bool m_rangeFogEnable;
 		bool m_inRenderTarget;
+		// Set when SetRenderTarget was given a recognised texture whose lazy
+		// upload failed: the target is invalid, so Clear/Draw fail instead of
+		// silently rendering to the default target.
+		bool m_renderTargetFailed;
 		D3DMATERIAL9 m_material;
 		DWORD m_fvf;
 		D3DVIEWPORT9 m_viewport;
@@ -2486,6 +2511,9 @@ class IDirect3DDevice9 : public IDirect3DResource9
 		DWORD m_alphaFunc;
 		DWORD m_cullMode;
 		DWORD m_fillMode;
+		bool m_scissorTest;
+		RECT m_scissorRect;
+		DWORD m_colorWriteEnable;
 		D3DXMATRIX m_transforms[512];
 
 		bool ComputeUntexturedStage0Color(const float* current, float* out) const;

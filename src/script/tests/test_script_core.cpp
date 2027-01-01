@@ -197,9 +197,16 @@ static void TestCallMethod()
 	ScriptObject* object = ScriptObject_NewForeign(&backend, &backend);
 
 	long value = 0;
+	Script_ResetFailedCallCount();
 	TEST_ASSERT(Script_CallMethod(object, "Twice", Script_BuildValue("(i)", 21), &value) && value == 42);
 	TEST_ASSERT(!Script_CallMethod(object, "Missing", Script_BuildValue("()")));
 	TEST_ASSERT(!Script_CallMethod(nullptr, "Twice", Script_BuildValue("(i)", 1)));
+	// a missing handler is not a failure; a callback that raised is
+	TEST_ASSERT(Script_GetFailedCallCount() == 0);
+	TEST_ASSERT(!Script_CallMethod(object, "Twice", Script_BuildValue("()")));
+	TEST_ASSERT(Script_GetFailedCallCount() == 1);
+	Script_ResetFailedCallCount();
+	TEST_ASSERT(Script_GetFailedCallCount() == 0);
 	TEST_ASSERT(Script_HasAttr(object, "Twice") && !Script_HasAttr(object, "Missing"));
 
 	Script_INCREF(object);

@@ -268,6 +268,15 @@ bool Script_CallMethod(ScriptObject* object, const char* name, ScriptObject* arg
 ScriptObject* Script_CallMethodObject(ScriptObject* object, const char* name, ScriptObject* args);
 bool Script_HasAttr(ScriptObject* object, const char* name);
 
+// Diagnostics for script -> engine callbacks. Counts the calls that ended in
+// ScriptCallStatus::Error (the script raised), not the ones whose receiver has
+// no such method: a missing optional handler is normal, a raised exception is
+// not. Callers that only log the failure (window OnRender and friends) would
+// otherwise lose it; the testroom harness fails a scenario when this is not
+// zero after the run.
+unsigned long Script_GetFailedCallCount();
+void Script_ResetFailedCallCount();
+
 // ---------------------------------------------------------------------------
 // Native modules
 // ---------------------------------------------------------------------------

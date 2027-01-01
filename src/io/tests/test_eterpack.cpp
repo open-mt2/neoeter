@@ -211,9 +211,11 @@ int main()
 		{ return std::string(p->begin(), p->end()); };
 
 		// Redirect: virtual name -> existing pack file, with chains and case folding.
+		// ResolveName returns the normalized pack key: ConvertFileName drops the
+		// legacy "d:/ymir work/" root, so the chain ends at the relative path.
 		packMgr.SetRedirect("mod/alias.gr2", "MOD/ALIAS2.GR2");
 		packMgr.SetRedirect("mod/alias2.gr2", swordPath);
-		TEST_ASSERT(packMgr.ResolveName("Mod\\Alias.gr2") == "d:/ymir work/item/weapon/sword_001.gr2");
+		TEST_ASSERT(packMgr.ResolveName("Mod\\Alias.gr2") == "ymir work/item/weapon/sword_001.gr2");
 		TEST_ASSERT(packMgr.isExist("mod/alias.gr2"));
 		CEterPackManager::TPackDataPtr data;
 		TEST_ASSERT(packMgr.Get("mod/alias.gr2", data) && asString(data) == swordContent);

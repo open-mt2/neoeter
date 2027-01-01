@@ -55,6 +55,22 @@ if(TARGET imgui)
         FILES_MATCHING PATTERN "*.h")
 endif()
 
+# Runtime shader payload (GL/GLES). Installed layout:
+#   <prefix>/share/neoeter/shaders/gl/{dof.vert,dof.frag,combine.frag}
+#   <prefix>/share/neoeter/shaders/gles/{dof.vert,dof.frag,fixed_function.vert,fixed_function.frag}
+# Loaded by Neoeter::LoadShaderSource as <exedir>/../share/neoeter/shaders
+# for a binary in <prefix>/bin. Component "shaders" allows
+# `cmake --install <build> --prefix <dir> --component shaders` (packaging and
+# the test_shader_source_installed CTest).
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/base/backends/gl/shaders/"
+    DESTINATION share/neoeter/shaders/gl
+    COMPONENT shaders
+    FILES_MATCHING PATTERN "*.vert" PATTERN "*.frag")
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/base/backends/gles/shaders/"
+    DESTINATION share/neoeter/shaders/gles
+    COMPONENT shaders
+    FILES_MATCHING PATTERN "*.vert" PATTERN "*.frag")
+
 install(EXPORT NeoeterTargets
     FILE NeoeterTargets.cmake
     NAMESPACE Neoeter::

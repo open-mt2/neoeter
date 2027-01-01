@@ -1,0 +1,59 @@
+#version 120
+uniform sampler2D uScene;
+uniform sampler2D uDepth;
+uniform vec2 uTexel;
+uniform float uNear;
+uniform float uFar;
+uniform float uFocus;
+uniform float uRange;
+uniform float uBlur;
+
+float LinearDepth(float d)
+{
+	return (uNear * uFar) / (uFar - d * (uFar - uNear));
+}
+
+void main()
+{
+	vec2 uv = gl_TexCoord[0].xy;
+	float viewZ = LinearDepth(texture2D(uDepth, uv).r);
+	float coc = clamp((abs(viewZ - uFocus) - uRange) / max(uRange, 1.0), 0.0, 1.0);
+	coc = coc * coc * (3.0 - 2.0 * coc);
+	vec3 color = texture2D(uScene, uv).rgb;
+
+	if (coc > 0.001 && uBlur > 0.001)
+	{
+		vec2 offset = uTexel * (coc * uBlur);
+		vec3 accum = color;
+		float weight = 1.0;
+
+		accum += texture2D(uScene, uv + vec2(0.5, 0.0) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.25, 0.433) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(-0.25, 0.433) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(-0.5, 0.0) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(-0.25, -0.433) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.25, -0.433) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.866, 0.5) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.0, 1.0) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(-0.866, 0.5) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(-0.866, -0.5) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.0, -1.0) * offset).rgb;
+		weight += 1.0;
+		accum += texture2D(uScene, uv + vec2(0.866, -0.5) * offset).rgb;
+		weight += 1.0;
+
+		color = accum / weight;
+	}
+
+	gl_FragColor = vec4(color, 1.0);
+}

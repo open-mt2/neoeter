@@ -4,6 +4,21 @@
 
 #include <cstdio>
 
+namespace
+{
+	unsigned long gs_failedCallCount = 0;
+}
+
+unsigned long Script_GetFailedCallCount()
+{
+	return gs_failedCallCount;
+}
+
+void Script_ResetFailedCallCount()
+{
+	gs_failedCallCount = 0;
+}
+
 ScriptObject* Script_BadArgument()
 {
 	ScriptErr_SetString(ScriptErrorType::TypeError, "bad argument type for built-in operation");
@@ -189,6 +204,9 @@ ScriptObject* Script_CallMethodObject(ScriptObject* object, const char* name, Sc
 	ScriptObject* result = nullptr;
 	const ScriptCallStatus status = object->Backend()->CallMethod(object, name, callArgs, &result);
 	Script_DecRef(callArgs);
+
+	if (status == ScriptCallStatus::Error)
+		++gs_failedCallCount;
 
 	return status == ScriptCallStatus::Ok ? result : nullptr;
 }

@@ -1,10 +1,14 @@
 #include "support/OffscreenGL.h"
 
+#if defined(OPENMT2_RENDERER_GLES)
+#include <GLES3/gl3.h>
+#else
 #ifndef GL_GLEXT_PROTOTYPES
 #define GL_GLEXT_PROTOTYPES 1
 #endif
 #include <GL/gl.h>
 #include <GL/glext.h>
+#endif
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -135,18 +139,29 @@ namespace render
 			return false;
 		}
 
+#if defined(OPENMT2_RENDERER_GLES)
+		if (!eglBindAPI(EGL_OPENGL_ES_API))
+		{
+			Fail(error, "eglBindAPI(EGL_OPENGL_ES_API) failed");
+			Destroy();
+			return false;
+		}
+		const EGLint renderableType = EGL_OPENGL_ES3_BIT;
+#else
 		if (!eglBindAPI(EGL_OPENGL_API))
 		{
 			Fail(error, "eglBindAPI(EGL_OPENGL_API) failed");
 			Destroy();
 			return false;
 		}
+		const EGLint renderableType = EGL_OPENGL_BIT;
+#endif
 
 		const EGLint configAttributes[] = {
 			EGL_SURFACE_TYPE,
 			0, // surfaceless: rendering goes to an FBO
 			EGL_RENDERABLE_TYPE,
-			EGL_OPENGL_BIT,
+			renderableType,
 			EGL_RED_SIZE,
 			8,
 			EGL_GREEN_SIZE,
@@ -171,7 +186,16 @@ namespace render
 		}
 
 		// Match CMSWindow (MSWindow.cpp): the renderer is a GL 2.1 compatibility
-		// pipeline, not a core profile.
+		// pipeline, not a core profile. The GLES build asks for an ES 3 context.
+#if defined(OPENMT2_RENDERER_GLES)
+		const EGLint contextAttributes[] = {
+			EGL_CONTEXT_MAJOR_VERSION,
+			3,
+			EGL_CONTEXT_MINOR_VERSION,
+			0,
+			EGL_NONE,
+		};
+#else
 		const EGLint contextAttributes[] = {
 			EGL_CONTEXT_MAJOR_VERSION,
 			2,
@@ -179,6 +203,7 @@ namespace render
 			1,
 			EGL_NONE,
 		};
+#endif
 
 		m_impl->context = eglCreateContext(m_impl->display, config, EGL_NO_CONTEXT, contextAttributes);
 		if (m_impl->context == EGL_NO_CONTEXT)
@@ -235,12 +260,23 @@ namespace render
 
 		// D3D9 depth is [0, 1] and the client enables clip control in MSWindow.
 		// Mirror that here so depth-tested scenes exercise the same pipeline.
-		auto clipControl = reinterpret_cast<PFNGLCLIPCONTROLPROC>(eglGetProcAddress("glClipControl"));
+		// GLES 3.0 has no core glClipControl; Mesa exposes it via
+		// GL_EXT_clip_control, which is the same entry point.
+		typedef void (*PFNCLIPCONTROL)(GLenum, GLenum);
+		auto clipControl = reinterpret_cast<PFNCLIPCONTROL>(eglGetProcAddress("glClipControl"));
 		if (clipControl)
 			clipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+		else
+			std::fprintf(stderr, "[warn] glClipControl unavailable; depth range may differ\n");
 
+#if defined(OPENMT2_RENDERER_GLES)
+		glDepthRangef(0.0f, 1.0f);
+#else
 		glDepthRange(0.0, 1.0);
+#endif
+#if !defined(OPENMT2_RENDERER_GLES)
 		glDisable(GL_MULTISAMPLE);
+#endif
 		glDisable(GL_DITHER);
 		glPixelStorei(GL_PACK_ALIGNMENT, 1);
 		glViewport(0, 0, width, height);

@@ -38,18 +38,19 @@ namespace
 			RenderHandle CreateDepthStencil(uint32_t, uint32_t) override { return RenderHandle{2, 1}; }
 			RenderHandle CreateDepthTexture(uint32_t, uint32_t) override { return RenderHandle{3, 1}; }
 			void Destroy(RenderHandle) override {}
-			void UploadTextureLevel(RenderHandle, uint32_t level, uint32_t format, uint32_t width,
+			bool UploadTextureLevel(RenderHandle, uint32_t level, uint32_t format, uint32_t width,
 									uint32_t height, const void* data, size_t size) override
 			{
-				if (level != 0) return;
+				if (level != 0) return true;
 				++upload.count;
 				upload.format = format;
 				upload.width = width;
 				upload.height = height;
 				upload.data.assign(static_cast<const uint8_t*>(data),
 								   static_cast<const uint8_t*>(data) + size);
+				return true;
 			}
-			void FinalizeTexture(RenderHandle, uint32_t) override {}
+			bool FinalizeTexture(RenderHandle, uint32_t) override { return true; }
 			uintptr_t GetNativeTexture(RenderHandle) override { return 0; }
 			void BindDefaultRenderTarget() override {}
 			void BindRenderTarget(RenderHandle) override {}
@@ -57,12 +58,12 @@ namespace
 			void BindDepthTexture(RenderHandle) override {}
 			bool PostProcessDepthOfField(RenderHandle, RenderHandle, const DepthOfFieldParams&, uint32_t, uint32_t) override { return false; }
 			void SetViewport(int32_t, int32_t, uint32_t, uint32_t) override {}
-			void Clear(uint32_t, uint32_t, float, uint32_t) override {}
-			void BeginFrame() override {}
-			void Present() override {}
+			bool Clear(uint32_t, uint32_t, float, uint32_t) override { return true; }
+			bool BeginFrame() override { return true; }
+			bool Present() override { return true; }
 			void BindStageTexture(uint32_t, RenderHandle) override {}
 			void ApplyState(const RenderState&) override {}
-			void Draw(const DrawCall&) override {}
+			bool Draw(const DrawCall&) override { return true; }
 			bool Readback(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*) override { return false; }
 	};
 

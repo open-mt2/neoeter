@@ -8,7 +8,14 @@
 // Platform_LoadGLFunctions() (wired to SDL_GL_GetProcAddress after the
 // context is created).
 
-#if defined(_WIN32)
+#if defined(OPENMT2_RENDERER_GLES)
+
+// OpenGL ES 3 build: the GLES headers declare every entry point directly.
+#include <GLES3/gl3.h>
+
+inline bool Platform_LoadGLFunctions(void* (*)(const char*)) { return true; }
+
+#elif defined(_WIN32)
 
 #include <windows.h>
 #include <GL/gl.h>

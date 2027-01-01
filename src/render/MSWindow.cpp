@@ -2,12 +2,19 @@
 #include <Neoeter/Render/MSWindow.h>
 #include <Neoeter/Platform/PlatformWindow.h>
 #include <Neoeter/Debug/Debug.h>
+#include <Neoeter/Platform/Base/BenchMode.h>
 
 #include "NativeWindow.h"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
 #include <Neoeter/Platform/GLCompat.h>
+
+#if defined(OPENMT2_RENDERER_VK)
+#include <SDL2/SDL_vulkan.h>
+#include <vulkan/vulkan.h>
+#include <Neoeter/Platform/RenderBackend.h>
+#endif
 
 // Windows GL headers only ship the 1.1 subset; the constant comes from
 // glext.h, which the loader adds.
@@ -140,6 +147,10 @@ bool CMSWindow::Create(const char* c_szName, int /*brush*/, uint32_t /*cs*/, uin
 	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
 	Uint32 windowFlags = SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL;
+#if defined(OPENMT2_RENDERER_VK)
+	// The Vulkan backend owns presentation: the window only provides the surface.
+	windowFlags = SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN;
+#endif
 
 	// Do NOT specify SDL_WINDOW_RESIZABLE; set min/max size equal to target dimensions.
 	// Tiling WMs (i3, Sway, Hyprland, bspwm) automatically treat fixed-size windows as floating.
@@ -163,6 +174,30 @@ bool CMSWindow::Create(const char* c_szName, int /*brush*/, uint32_t /*cs*/, uin
 	SDL_SetWindowSize(ms_pSDLWindow, width, height);
 	SDL_SetWindowPosition(ms_pSDLWindow, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
+#if defined(OPENMT2_RENDERER_VK)
+	{
+		unsigned int extensionCount = 0;
+		SDL_Vulkan_GetInstanceExtensions(ms_pSDLWindow, &extensionCount, nullptr);
+		std::vector<const char*> extensions(extensionCount);
+		SDL_Vulkan_GetInstanceExtensions(ms_pSDLWindow, &extensionCount, extensions.data());
+		VkInstance instance = reinterpret_cast<VkInstance>(
+			Platform_GetRenderBackend().GetNativeInstance(extensions.data(), extensionCount));
+		VkSurfaceKHR surface = VK_NULL_HANDLE;
+		if (instance && SDL_Vulkan_CreateSurface(ms_pSDLWindow, instance, &surface) == SDL_TRUE)
+		{
+			if (!Platform_GetRenderBackend().AttachSurface(reinterpret_cast<void*>(surface),
+														   static_cast<uint32_t>(width),
+														   static_cast<uint32_t>(height)))
+				TraceError("[VK] AttachSurface failed\n");
+			else
+				Tracef("[VK] presentation surface attached (%dx%d)\n", width, height);
+		}
+		else
+		{
+			TraceError("[VK] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+		}
+	}
+#else
 	ms_pGLContext = SDL_GL_CreateContext(ms_pSDLWindow);
 	if (!ms_pGLContext)
 	{
@@ -171,7 +206,16 @@ bool CMSWindow::Create(const char* c_szName, int /*brush*/, uint32_t /*cs*/, uin
 	else
 	{
 		SDL_GL_MakeCurrent(ms_pSDLWindow, ms_pGLContext);
-		SDL_GL_SetSwapInterval(1);
+		// OPENMT2_BENCH_NOLIMIT drops vsync for GL/GLES benchmarks; default stays 1.
+		if (Neoeter::Bench::NoLimit())
+		{
+			SDL_GL_SetSwapInterval(0);
+			Tracef("[SDL2] bench no-limit: SDL_GL_SetSwapInterval(0)\n");
+		}
+		else
+		{
+			SDL_GL_SetSwapInterval(1);
+		}
 
 		if (!Platform_LoadGLFunctions(SDLGetProcAddress))
 		{
@@ -192,6 +236,7 @@ bool CMSWindow::Create(const char* c_szName, int /*brush*/, uint32_t /*cs*/, uin
 		SDL_GL_SwapWindow(ms_pSDLWindow);
 		Tracef("[SDL2] Initialized OpenGL context for window %p\n", ms_pSDLWindow);
 	}
+#endif
 
 	Neoeter::Debug::Initialize();
 
@@ -289,6 +334,14 @@ void CMSWindow::SetVisibleMode(bool isVisible)
 
 void CMSWindow::Present()
 {
+#if defined(OPENMT2_RENDERER_VK)
+	// The Vulkan backend owns the swapchain: Present() submits and presents.
+	// A failed submit/present is logged here instead of being dropped silently
+	// (the window layer is the only caller and cannot return an HRESULT).
+	if (!Platform_GetRenderBackend().Present())
+		std::fprintf(stderr, "[render] Vulkan Present failed\n");
+	return;
+#else
 	if (ms_pGLContext && ms_pSDLWindow)
 	{
 		SDL_GL_SwapWindow(ms_pSDLWindow);
@@ -301,6 +354,7 @@ void CMSWindow::Present()
 	{
 		SDL_UpdateWindowSurface(ms_pSDLWindow);
 	}
+#endif
 }
 
 void CMSWindow::Show()

@@ -12,9 +12,9 @@ void* g_pfnForceLinkImageLoader[] = {
 	(void*)&Platform_GetImageInfo,
 	(void*)&Platform_DecodeImage};
 
-// The renderer, not the platform, selects this translation unit: the GL
-// compatibility facade is the Windows path too.
-#if defined(OPENMT2_RENDERER_GL)
+// The renderer, not the platform, selects this translation unit: the D3D9
+// compatibility facade is backend-agnostic (desktop GL, Vulkan and GLES 3).
+#if defined(OPENMT2_RENDERER_GL) || defined(OPENMT2_RENDERER_VK) || defined(OPENMT2_RENDERER_GLES)
 #include <Neoeter/Platform/RenderBackend.h>
 #include <algorithm>
 #include <cstring>
@@ -100,7 +100,13 @@ RenderHandle IDirect3DTexture9::GetTextureHandle()
 		if (m_bDepthTexture)
 			m_handle = Backend().CreateDepthTexture(m_width, m_height);
 		else if (!m_data.empty())
-			UploadToBackend();
+		{
+			// A failed upload must not publish an allocated-but-unusable
+			// handle: the texture stays unbound (handle 0) until an UnlockRect
+			// retry succeeds.
+			if (!UploadToBackend())
+				return RenderHandle{0, 0};
+		}
 	}
 	return m_handle;
 }
@@ -157,16 +163,17 @@ HRESULT IDirect3DTexture9::LockRect(UINT Level, D3DLOCKED_RECT* pLockedRect, con
 
 HRESULT IDirect3DTexture9::UnlockRect(UINT)
 {
-	UploadToBackend();
-	return S_OK;
+	// Honest failure: a rejected upload leaves the texture dirty so a
+	// later UnlockRect retries, and the HRESULT reports E_FAIL.
+	return UploadToBackend() ? S_OK : E_FAIL;
 }
 
-void IDirect3DTexture9::UploadLevelToBackend(UINT level, const BYTE* pBytes, size_t dataSize)
+bool IDirect3DTexture9::UploadLevelToBackend(UINT level, const BYTE* pBytes, size_t dataSize)
 {
-	if (!pBytes || dataSize <= 0) return;
+	if (!pBytes || dataSize <= 0) return false;
 	UINT mipW = std::max(1u, m_width >> level);
 	UINT mipH = std::max(1u, m_height >> level);
-	Backend().UploadTextureLevel(m_handle, level, (uint32_t)m_format, mipW, mipH, pBytes, dataSize);
+	return Backend().UploadTextureLevel(m_handle, level, (uint32_t)m_format, mipW, mipH, pBytes, dataSize);
 }
 
 void IDirect3DTexture9::Fill(const DWORD color)
@@ -197,18 +204,23 @@ void IDirect3DTexture9::Fill(const DWORD color)
 	m_dirty = true;
 }
 
-void IDirect3DTexture9::UploadToBackend()
+bool IDirect3DTexture9::UploadToBackend()
 {
-	if (m_bDepthTexture) return;
-	if (m_data.empty()) return;
+	if (m_bDepthTexture) return true;
+	if (m_data.empty()) return true;
 	if (!m_handle.IsValid())
 	{
 		m_handle = Backend().CreateTexture();
 	}
-	if (!m_handle.IsValid()) return;
+	if (!m_handle.IsValid())
+	{
+		// Keep m_dirty: a failed handle creation is retried on the next unlock.
+		std::fprintf(stderr, "[D3D] texture upload failed: no backend texture handle\n");
+		return false;
+	}
 
 	// Upload Level 0
-	UploadLevelToBackend(0, m_data.data(), m_data.size());
+	bool ok = UploadLevelToBackend(0, m_data.data(), m_data.size());
 
 	// Upload any other mip levels
 	UINT maxLevel = 0;
@@ -217,13 +229,24 @@ void IDirect3DTexture9::UploadToBackend()
 		UINT level = kv.first;
 		if (level > 0 && !kv.second.empty())
 		{
-			UploadLevelToBackend(level, kv.second.data(), kv.second.size());
+			if (ok)
+				ok = UploadLevelToBackend(level, kv.second.data(), kv.second.size());
 			if (level > maxLevel) maxLevel = level;
 		}
 	}
 
-	Backend().FinalizeTexture(m_handle, maxLevel);
-	m_dirty = false;
+	if (ok)
+		ok = Backend().FinalizeTexture(m_handle, maxLevel);
+	if (ok)
+	{
+		m_dirty = false;
+		return true;
+	}
+	// Keep m_dirty so a later UnlockRect retries, and drop the backend handle so
+	// an allocated-but-unusable name is never published.
+	Backend().Destroy(m_handle);
+	m_handle = RenderHandle{0, 0};
+	return false;
 }
 
 size_t IDirect3DTexture9::GetFormatBytesPerPixel(D3DFORMAT fmt)
@@ -285,12 +308,13 @@ IDirect3DDevice9::IDirect3DDevice9()
 	  m_specularEnable(false),
 	  m_fogEnable(false), m_fogColor(0), m_fogVertexMode(D3DFOG_NONE), m_fogTableMode(D3DFOG_NONE),
 	  m_fogStart(0.0f), m_fogEnd(0.0f), m_fogDensity(1.0f), m_rangeFogEnable(false),
-	  m_inRenderTarget(false), m_fvf(D3DFVF_XYZ),
+	  m_inRenderTarget(false), m_renderTargetFailed(false), m_fvf(D3DFVF_XYZ),
 	  m_srcBlend(D3DBLEND_SRCALPHA), m_destBlend(D3DBLEND_INVSRCALPHA),
 	  m_zEnable(false), m_zWriteEnable(true), m_zFunc(D3DCMP_LESSEQUAL),
 	  m_alphaBlendEnable(false), m_alphaTestEnable(false),
 	  m_alphaRef(0), m_alphaFunc(D3DCMP_ALWAYS),
-	  m_cullMode(D3DCULL_CCW), m_fillMode(D3DFILL_SOLID)
+	  m_cullMode(D3DCULL_CCW), m_fillMode(D3DFILL_SOLID),
+	  m_scissorTest(false), m_scissorRect{0, 0, 0, 0}, m_colorWriteEnable(0xF)
 {
 	std::memset(&m_viewport, 0, sizeof(m_viewport));
 	m_viewport.MaxZ = 1.0f;
@@ -331,12 +355,13 @@ IDirect3DDevice9::~IDirect3DDevice9()
 
 HRESULT IDirect3DDevice9::BeginScene()
 {
-	Backend().BeginFrame();
-	return S_OK;
+	return Backend().BeginFrame() ? S_OK : E_FAIL;
 }
 
 HRESULT IDirect3DDevice9::EndScene()
 {
+	// Presentation is owned by the window layer (CMSWindow::Present calls
+	// IRenderBackend::Present); EndScene only closes the recorded frame.
 	return S_OK;
 }
 
@@ -459,6 +484,12 @@ void IDirect3DDevice9::FillRenderState(RenderState& state) const
 	state.alphaFunc = m_alphaFunc;
 	state.cullMode = m_cullMode;
 	state.fillMode = m_fillMode;
+	state.scissorTest = m_scissorTest;
+	state.scissor[0] = (int32_t)m_scissorRect.left;
+	state.scissor[1] = (int32_t)m_scissorRect.top;
+	state.scissor[2] = (int32_t)(m_scissorRect.right - m_scissorRect.left);
+	state.scissor[3] = (int32_t)(m_scissorRect.bottom - m_scissorRect.top);
+	state.colorWriteEnable = m_colorWriteEnable;
 	state.fogEnable = m_fogEnable;
 	state.fogColor = m_fogColor;
 	state.fogVertexMode = m_fogVertexMode;
@@ -544,6 +575,7 @@ HRESULT IDirect3DDevice9::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurf
 	{
 		Backend().BindDefaultRenderTarget();
 		m_inRenderTarget = false;
+		m_renderTargetFailed = false;
 		return S_OK;
 	}
 
@@ -555,11 +587,23 @@ HRESULT IDirect3DDevice9::SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurf
 	{
 		Backend().BindDefaultRenderTarget();
 		m_inRenderTarget = false;
+		m_renderTargetFailed = false;
 		return S_OK;
 	}
 
-	Backend().BindRenderTarget(pTexture->GetTextureHandle());
+	const RenderHandle handle = pTexture->GetTextureHandle();
+	if (!handle.IsValid())
+	{
+		// Recognised texture whose lazy upload/allocation failed: do not
+		// silently bind the default target (handle 0). Mark the bound target
+		// invalid so Clear/Draw return E_FAIL and nothing else is touched.
+		m_renderTargetFailed = true;
+		m_inRenderTarget = false;
+		return S_OK;
+	}
+	Backend().BindRenderTarget(handle);
 	m_inRenderTarget = true;
+	m_renderTargetFailed = false;
 	return S_OK;
 }
 
@@ -591,6 +635,8 @@ HRESULT IDirect3DDevice9::PostProcessDepthOfField(IDirect3DTexture9* pColorTextu
 {
 	if (!pColorTexture || !pDepthTexture)
 		return E_INVALIDARG;
+	if (m_renderTargetFailed)
+		return E_FAIL;
 
 	const bool bApplied = Backend().PostProcessDepthOfField(
 		pColorTexture->GetTextureHandle(),
@@ -604,8 +650,8 @@ HRESULT IDirect3DDevice9::PostProcessDepthOfField(IDirect3DTexture9* pColorTextu
 
 HRESULT IDirect3DDevice9::Clear(DWORD /*Count*/, const RECT* /*pRects*/, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
-	Backend().Clear((uint32_t)Flags, (uint32_t)Color, Z, (uint32_t)Stencil);
-	return S_OK;
+	if (m_renderTargetFailed) return E_FAIL;
+	return Backend().Clear((uint32_t)Flags, (uint32_t)Color, Z, (uint32_t)Stencil) ? S_OK : E_FAIL;
 }
 
 HRESULT IDirect3DDevice9::SetViewport(const D3DVIEWPORT9* pViewport)
@@ -655,6 +701,12 @@ HRESULT IDirect3DDevice9::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value)
 			break;
 		case D3DRS_FILLMODE:
 			m_fillMode = Value;
+			break;
+		case D3DRS_SCISSORTESTENABLE:
+			m_scissorTest = (Value != 0);
+			break;
+		case D3DRS_COLORWRITEENABLE:
+			m_colorWriteEnable = Value & 0xFu;
 			break;
 		case D3DRS_TEXTUREFACTOR:
 			m_textureFactor = Value;
@@ -738,6 +790,12 @@ HRESULT IDirect3DDevice9::GetRenderState(D3DRENDERSTATETYPE State, DWORD* pValue
 			break;
 		case D3DRS_FILLMODE:
 			*pValue = m_fillMode;
+			break;
+		case D3DRS_SCISSORTESTENABLE:
+			*pValue = m_scissorTest ? 1 : 0;
+			break;
+		case D3DRS_COLORWRITEENABLE:
+			*pValue = m_colorWriteEnable;
 			break;
 		case D3DRS_TEXTUREFACTOR:
 			*pValue = m_textureFactor;
@@ -1016,6 +1074,7 @@ HRESULT IDirect3DDevice9::GetTexture(DWORD Stage, IDirect3DBaseTexture9** ppText
 
 HRESULT IDirect3DDevice9::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
+	if (m_renderTargetFailed) return E_FAIL;
 	if (!m_streams[0].vb || !m_streams[0].vb->GetData()) return S_OK;
 
 	UINT stride = m_streams[0].stride ? m_streams[0].stride : D3DXGetFVFVertexSize(m_fvf);
@@ -1059,12 +1118,12 @@ HRESULT IDirect3DDevice9::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT Sta
 	call.primitiveCount = PrimitiveCount;
 	std::memcpy(call.primaryColor, primaryColor, sizeof(primaryColor));
 
-	Backend().Draw(call);
-	return S_OK;
+	return Backend().Draw(call) ? S_OK : E_FAIL;
 }
 
 HRESULT IDirect3DDevice9::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, INT BaseVertexIndex, UINT /*MinIndex*/, UINT NumVertices, UINT StartIndex, UINT PrimitiveCount)
 {
+	if (m_renderTargetFailed) return E_FAIL;
 	if (!m_streams[0].vb || !m_pIndexBuffer) return S_OK;
 	if (!m_streams[0].vb->GetData() || !m_pIndexBuffer->GetData()) return S_OK;
 
@@ -1110,12 +1169,12 @@ HRESULT IDirect3DDevice9::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, I
 	call.primitiveCount = PrimitiveCount;
 	std::memcpy(call.primaryColor, primaryColor, sizeof(primaryColor));
 
-	Backend().Draw(call);
-	return S_OK;
+	return Backend().Draw(call) ? S_OK : E_FAIL;
 }
 
 HRESULT IDirect3DDevice9::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+	if (m_renderTargetFailed) return E_FAIL;
 	if (!pVertexStreamZeroData) return S_OK;
 
 	UINT stride = VertexStreamZeroStride ? VertexStreamZeroStride : D3DXGetFVFVertexSize(m_fvf);
@@ -1159,12 +1218,12 @@ HRESULT IDirect3DDevice9::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT P
 	call.primitiveCount = PrimitiveCount;
 	std::memcpy(call.primaryColor, primaryColor, sizeof(primaryColor));
 
-	Backend().Draw(call);
-	return S_OK;
+	return Backend().Draw(call) ? S_OK : E_FAIL;
 }
 
 HRESULT IDirect3DDevice9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT /*MinVertexIndex*/, UINT NumVertexIndices, UINT PrimitiveCount, const void* pIndexData, D3DFORMAT IndexDataFormat, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+	if (m_renderTargetFailed) return E_FAIL;
 	if (!pVertexStreamZeroData || !pIndexData) return S_OK;
 
 	UINT stride = VertexStreamZeroStride ? VertexStreamZeroStride : D3DXGetFVFVertexSize(m_fvf);
@@ -1208,8 +1267,7 @@ HRESULT IDirect3DDevice9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType,
 	call.primitiveCount = PrimitiveCount;
 	std::memcpy(call.primaryColor, primaryColor, sizeof(primaryColor));
 
-	Backend().Draw(call);
-	return S_OK;
+	return Backend().Draw(call) ? S_OK : E_FAIL;
 }
 
-#endif // OPENMT2_RENDERER_GL
+#endif // OPENMT2_RENDERER_GL || OPENMT2_RENDERER_VK || OPENMT2_RENDERER_GLES

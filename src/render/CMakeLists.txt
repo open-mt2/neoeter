@@ -46,13 +46,25 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endforeach()
 endif()
 
-# Find dependencies: Threads, SDL2 (both targets since T1.2), OpenGL/Freetype
+# Find dependencies: Threads, SDL2 (both targets), OpenGL/Freetype
 find_package(Threads REQUIRED)
 find_package(SDL2 REQUIRED)
 if(UNIX)
     find_package(OpenGL REQUIRED)
     find_package(Freetype REQUIRED)
     find_package(Fontconfig QUIET)
+endif()
+
+if(NEOETER_RENDERER STREQUAL "VK")
+    find_package(Vulkan REQUIRED)
+    # The window layer still creates a desktop GL context until a Vulkan
+    # swapchain exists, so MSWindow.cpp keeps its GL symbols.
+    set(_NEOETER_RENDER_LIB Vulkan::Vulkan OpenGL::GL)
+elseif(NEOETER_RENDERER STREQUAL "GLES")
+    find_library(GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
+    set(_NEOETER_RENDER_LIB ${GLESV2_LIBRARY})
+else()
+    set(_NEOETER_RENDER_LIB OpenGL::GL)
 endif()
 
 file(GLOB ETERLIB_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
@@ -106,7 +118,7 @@ target_link_libraries(neoeter_render
         neoeter_platform_math
         Threads::Threads
         SDL2::SDL2
-        $<$<PLATFORM_ID:Linux,Darwin>:OpenGL::GL>
+        $<$<PLATFORM_ID:Linux,Darwin>:${_NEOETER_RENDER_LIB}>
         $<$<PLATFORM_ID:Linux,Darwin>:Freetype::Freetype>
 )
 

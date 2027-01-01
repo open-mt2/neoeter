@@ -11,10 +11,15 @@
 
 #include <Neoeter/Platform/DirectXMathCompat.h>
 #include <Neoeter/Platform/GLCompat.h>
+#include <Neoeter/Platform/Base/ShaderSource.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #ifndef GL_COMPRESSED_RGB_S3TC_DXT1_EXT
 #define GL_COMPRESSED_RGB_S3TC_DXT1_EXT 0x83F0
@@ -95,6 +100,47 @@ namespace eterbase
 			// carried in the snapshot for a future program-synthesising backend.
 			constexpr uint32_t kAppliedStages = 2;
 
+			// D3DTOP operations expressible exactly by one GL_COMBINE stage
+			// operation. Everything else uses the fragment-shader combine path
+			// below (exact D3D formula table; GL fixed-function remains the
+			// reference for the shared ops and for the alpha table).
+			bool IsFixedColorOpExact(DWORD op)
+			{
+				switch (op)
+				{
+					case D3DTOP_DISABLE:
+					case D3DTOP_SELECTARG1:
+					case D3DTOP_SELECTARG2:
+					case D3DTOP_MODULATE:
+					case D3DTOP_MODULATE2X:
+					case D3DTOP_MODULATE4X:
+					case D3DTOP_ADD:
+					case D3DTOP_ADDSIGNED:
+					case D3DTOP_ADDSIGNED2X:
+					case D3DTOP_SUBTRACT:
+					case D3DTOP_BLENDDIFFUSEALPHA:
+					case D3DTOP_BLENDTEXTUREALPHA:
+					case D3DTOP_BLENDFACTORALPHA:
+					case D3DTOP_BLENDCURRENTALPHA:
+						return true;
+					default:
+						return false;
+				}
+			}
+
+			// GLSL 1.20 fragment combiner for the D3DTOP table GL_COMBINE cannot
+			// express in one unit (ADDSMOOTH, BLENDTEXTUREALPHAPM, MODULATE* alpha/
+			// colour variants, MULTIPLYADD, LERP and unknown ops). The two stages
+			// go through it together whenever any active stage needs it, so the
+			// table also covers the ops GL_COMBINE could express: it mirrors
+			// ArgSource/ColorOperand/SetStageColorCombine and SetStageAlphaCombine
+			// for those. Projective texture coordinates are divided by Q
+			// (texture2DProj, like GL's own s/q) and fog is evaluated here because
+			// the fixed-function fog stage is bypassed while a fragment shader is
+			// active; the fog uniforms carry the state ApplyState applied to
+			// GL_FOG. MODULATEALPHA_ADDCOLOR/MODULATECOLOR_ADDALPHA and friends
+			// follow the D3D9 formula table shared with the D3D reference
+			// (documented approximation where D3D9 differs in operand order).
 			inline GLenum ToGLBlend(DWORD d3dBlend)
 			{
 				switch (d3dBlend)
@@ -183,6 +229,9 @@ namespace eterbase
 					case D3DTA_TFACTOR:
 						return GL_CONSTANT;
 					case D3DTA_SPECULAR:
+						// Documented alias: the client never selects
+						// D3DTA_SPECULAR in a texture stage; pinned by the
+						// fvf_specular CTest scene.
 						return GL_PRIMARY_COLOR;
 					case D3DTA_TEMP:
 						return GL_PREVIOUS;
@@ -208,7 +257,10 @@ namespace eterbase
 
 			GLfloat ClampColor(float value)
 			{
-				if (value < 0.0f) return 0.0f;
+				// NaN must never reach glLightfv/glMaterialfv: a NaN component
+				// in a light colour poisons the fixed-function vertex colour
+				// (0 * NaN) and the G channel of the 3C actor saturated.
+				if (!(value > 0.0f)) return 0.0f;
 				if (value > 1.0f) return 1.0f;
 				return value;
 			}
@@ -325,6 +377,73 @@ namespace eterbase
 
 			TLightCache gs_lightCache = {};
 
+			// Range fog: D3D9 RANGEFOGENABLE (vertex fog) uses the eye-space
+			// radial distance as the fog coordinate, which GL's fixed-function
+			// pipeline only gets through GL_FOG_COORD + a per-vertex fog array.
+			std::vector<float> gs_fogCoords;
+
+			bool RangeFogActive(const RenderState& state)
+			{
+				return state.fogEnable && state.rangeFogEnable &&
+					   state.fogTableMode == D3DFOG_NONE &&
+					   (state.fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
+			}
+
+			// Fills gs_fogCoords with length(view * world * position) for every
+			// vertex the draw can reference and binds it as the fog coordinate
+			// array. No-op when range fog is not active.
+			void SetupRangeFogVertexArray(const DrawCall& call, const RenderState& state)
+			{
+				if (!RangeFogActive(state)) return;
+				const uint8_t* vb = static_cast<const uint8_t*>(call.vertexData);
+				if (!vb || !call.stride) return;
+				size_t count = 0;
+				if (call.indexData)
+				{
+					uint32_t maxIndex = 0;
+					if (call.index32)
+					{
+						const uint32_t* indices = static_cast<const uint32_t*>(call.indexData);
+						for (uint32_t i = 0; i < call.indexCount; ++i)
+							maxIndex = std::max(maxIndex, indices[i]);
+					}
+					else
+					{
+						const uint16_t* indices = static_cast<const uint16_t*>(call.indexData);
+						for (uint32_t i = 0; i < call.indexCount; ++i)
+							maxIndex = std::max(maxIndex, (uint32_t)indices[i]);
+					}
+					count = (size_t)maxIndex + 1;
+				}
+				else
+				{
+					count = (size_t)call.startVertex + call.vertexCount;
+				}
+				if (count == 0) return;
+				// Eye-space modelview = view * world (column-major, like GL).
+				float mv[16];
+				for (int c = 0; c < 4; ++c)
+					for (int r = 0; r < 4; ++r)
+					{
+						float sum = 0.0f;
+						for (int k = 0; k < 4; ++k)
+							sum += state.view[k * 4 + r] * state.world[c * 4 + k];
+						mv[c * 4 + r] = sum;
+					}
+				gs_fogCoords.resize(count);
+				for (size_t i = 0; i < count; ++i)
+				{
+					const float* p = reinterpret_cast<const float*>(vb + i * call.stride);
+					const float x = p[0], y = p[1], z = p[2];
+					const float ex = mv[0] * x + mv[4] * y + mv[8] * z + mv[12];
+					const float ey = mv[1] * x + mv[5] * y + mv[9] * z + mv[13];
+					const float ez = mv[2] * x + mv[6] * y + mv[10] * z + mv[14];
+					gs_fogCoords[i] = std::sqrt(ex * ex + ey * ey + ez * ez);
+				}
+				glEnableClientState(0x8457 /* GL_FOG_COORD_ARRAY */);
+				glFogCoordPointer(GL_FLOAT, 0, gs_fogCoords.data());
+			}
+
 			bool IsCachedLightState(const RenderState& state)
 			{
 				return gs_lightCache.valid &&
@@ -378,8 +497,9 @@ namespace eterbase
 				std::memcpy(gs_lightCache.lights, state.lights, sizeof(state.lights));
 			}
 
-			void SetStageColorCombine(DWORD op, DWORD arg1, DWORD arg2)
+			void SetStageColorCombine(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2)
 			{
+				(void)arg0; // only the shader-path ops (MULTIPLYADD/LERP) read COLORARG0
 				const GLenum s0 = ToGLStageSource(arg1);
 				const GLenum s1 = ToGLStageSource(arg2);
 
@@ -413,6 +533,12 @@ namespace eterbase
 						glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, s0);
 						glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, s1);
 						break;
+					case D3DTOP_ADDSIGNED2X:
+						glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_ADD_SIGNED);
+						glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, s0);
+						glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, s1);
+						glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 2);
+						break;
 					case D3DTOP_SUBTRACT:
 						glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_SUBTRACT);
 						glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, s0);
@@ -424,6 +550,14 @@ namespace eterbase
 						glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, s0);
 						glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, s1);
 						glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, (op == D3DTOP_MODULATE2X) ? 2 : 4);
+						break;
+					case D3DTOP_BLENDDIFFUSEALPHA:
+						// D3D: arg1 * diffuse.a + arg2 * (1 - diffuse.a);
+						// PRIMARY_COLOR alpha is the diffuse (vertex/lit) alpha.
+						glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
+						glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, s0);
+						glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, s1);
+						glTexEnvi(GL_TEXTURE_ENV, GL_SRC2_RGB, GL_PRIMARY_COLOR);
 						break;
 					case D3DTOP_BLENDTEXTUREALPHA:
 						glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
@@ -630,6 +764,10 @@ namespace eterbase
 
 				if (fvf & D3DFVF_SPECULAR)
 				{
+					// Per-vertex specular channel is skipped in the layout:
+					// the client never selects D3DTA_SPECULAR in a texture
+					// stage (D3DTA_SPECULAR aliases the primary colour in all
+					// backends; pinned by the fvf_specular CTest scene).
 					offset += 4;
 				}
 
@@ -685,6 +823,25 @@ namespace eterbase
 
 		} // namespace
 
+		// GL error state is sticky: an error left by an earlier call must not
+		// hide or fake the result of the operation being checked.
+		// DrainGLErrors discards (and reports) pending errors before an
+		// operation; CheckGLError reports what the operation itself raised.
+		void DrainGLErrors(const char* where)
+		{
+			for (GLenum e = glGetError(); e != GL_NO_ERROR; e = glGetError())
+				std::fprintf(stderr, "[gl] %s: discarded stale GL error 0x%04x\n", where, (unsigned)e);
+		}
+
+		bool CheckGLError(const char* where)
+		{
+			const GLenum err = glGetError();
+			if (err == GL_NO_ERROR) return false;
+			std::fprintf(stderr, "[gl] %s failed: GL error 0x%04x\n", where, (unsigned)err);
+			while (glGetError() != GL_NO_ERROR) {}
+			return true;
+		}
+
 		GLRenderBackend::~GLRenderBackend()
 		{
 			for (auto& slot : m_resources)
@@ -706,12 +863,37 @@ namespace eterbase
 				glDeleteProgram(m_dofProgram);
 				m_dofProgram = 0;
 			}
+			if (m_combineProgram)
+			{
+				glDeleteProgram(m_combineProgram);
+				m_combineProgram = 0;
+			}
 			if (m_framebuffer)
 			{
 				GLuint fbo = m_framebuffer;
 				glDeleteFramebuffers(1, &fbo);
 				m_framebuffer = 0;
 			}
+#if !defined(_WIN32)
+			if (m_samplerObjects && (m_sampler[0] || m_sampler[1]))
+				glDeleteSamplers(2, m_sampler);
+#endif
+		}
+
+		void GLRenderBackend::EnsureSamplerObjects()
+		{
+			if (m_samplerInit) return;
+			m_samplerInit = true;
+#if !defined(_WIN32)
+			const GLubyte* extensions = glGetString(GL_EXTENSIONS);
+			const char* ext = extensions ? reinterpret_cast<const char*>(extensions) : "";
+			if (std::strstr(ext, "GL_ARB_sampler_objects") || std::strstr(ext, "GL_VERSION_3_3"))
+			{
+				glGenSamplers(2, m_sampler);
+				if (m_sampler[0] && m_sampler[1])
+					m_samplerObjects = true;
+			}
+#endif
 		}
 
 		RenderCaps GLRenderBackend::Caps() const
@@ -732,14 +914,25 @@ namespace eterbase
 			const GLubyte* extensions = glGetString(GL_EXTENSIONS);
 			const char* ext = extensions ? reinterpret_cast<const char*>(extensions) : "";
 			const bool s3tc = std::strstr(ext, "GL_EXT_texture_compression_s3tc") != nullptr;
+			GLint majorVersion = 0, minorVersion = 0;
+			glGetIntegerv(GL_MAJOR_VERSION, &majorVersion);
+			glGetIntegerv(GL_MINOR_VERSION, &minorVersion);
+			m_mirrorClampSupported =
+				std::strstr(ext, "GL_ARB_texture_mirror_clamp_to_edge") != nullptr ||
+				majorVersion > 4 || (majorVersion == 4 && minorVersion >= 4);
 
 			m_caps.maxTextureSize = static_cast<uint32_t>(maxTexture);
 			m_caps.dxt1 = s3tc;
 			m_caps.dxt5 = s3tc;
-			m_caps.twoSidedStencil = true;
-			m_caps.separateAlphaBlend = true;
+			// Stencil and separate-alpha-blend state are not part of the seam,
+			// and no backend allocates stencil storage (depth16 on GL/GLES,
+			// D32_SFLOAT on Vulkan): the capability must be honest.
+			m_caps.twoSidedStencil = false;
+			m_caps.separateAlphaBlend = false;
 			// The GL backend is the fixed-function reference implementation.
 			m_caps.fixedFunction = true;
+			// glPolygonMode(GL_LINE/GL_POINT) is available in desktop GL.
+			m_caps.fillModeNonSolid = true;
 		}
 
 		GLRenderBackend::ResourceSlot* GLRenderBackend::Lookup(RenderHandle handle, ResourceKind kind)
@@ -759,6 +952,9 @@ namespace eterbase
 			slot.used = true;
 			slot.kind = ResourceKind::Texture;
 			slot.glName = 0;
+			slot.uploadFailed = false;
+			slot.width = 0;
+			slot.height = 0;
 			++slot.generation;
 			return RenderHandle{index + 1, slot.generation};
 		}
@@ -772,6 +968,8 @@ namespace eterbase
 			slot.used = true;
 			slot.kind = ResourceKind::DepthStencil;
 			slot.glName = 0;
+			slot.width = width;
+			slot.height = height;
 			++slot.generation;
 
 			GLuint name = 0;
@@ -793,6 +991,8 @@ namespace eterbase
 			slot.used = true;
 			slot.kind = ResourceKind::DepthTexture;
 			slot.glName = 0;
+			slot.width = width;
+			slot.height = height;
 			++slot.generation;
 
 			GLuint name = 0;
@@ -833,21 +1033,29 @@ namespace eterbase
 			}
 			slot.used = false;
 			slot.glName = 0;
+			slot.uploadFailed = false;
+			slot.width = 0;
+			slot.height = 0;
 			++slot.generation;
 		}
 
-		void GLRenderBackend::UploadTextureLevel(RenderHandle texture, uint32_t level, uint32_t format,
+		bool GLRenderBackend::UploadTextureLevel(RenderHandle texture, uint32_t level, uint32_t format,
 												 uint32_t width, uint32_t height, const void* data,
 												 size_t dataSize)
 		{
 			ResourceSlot* slot = Lookup(texture, ResourceKind::Texture);
-			if (!slot || !data || dataSize == 0) return;
+			if (!slot || !data || dataSize == 0) return false;
+			DrainGLErrors("UploadTextureLevel");
 
 			if (!slot->glName)
 			{
 				GLuint name = 0;
 				glGenTextures(1, &name);
-				if (!name) return;
+				if (!name)
+				{
+					NoteUploadResult(texture, *slot, false);
+					return false;
+				}
 				slot->glName = name;
 			}
 			glBindTexture(GL_TEXTURE_2D, slot->glName);
@@ -855,6 +1063,11 @@ namespace eterbase
 			const GLsizei mipW = static_cast<GLsizei>(std::max(1u, width));
 			const GLsizei mipH = static_cast<GLsizei>(std::max(1u, height));
 			const D3DFORMAT fmt = static_cast<D3DFORMAT>(format);
+			if (level == 0)
+			{
+				slot->width = width;
+				slot->height = height;
+			}
 
 			if (fmt == D3DFMT_DXT1)
 			{
@@ -931,16 +1144,42 @@ namespace eterbase
 				}
 				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, mipW, mipH, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 			}
+			else if (fmt == D3DFMT_X8R8G8B8)
+			{
+				// X8R8G8B8 has undefined alpha bits: D3D9 samples it as opaque.
+				std::vector<uint8_t> rgba((size_t)mipW * mipH * 4, 255);
+				const uint8_t* src = static_cast<const uint8_t*>(data);
+				const size_t count = std::min((size_t)mipW * mipH, dataSize / 4);
+				for (size_t i = 0; i < count; ++i)
+				{
+					rgba[i * 4 + 0] = src[i * 4 + 2];
+					rgba[i * 4 + 1] = src[i * 4 + 1];
+					rgba[i * 4 + 2] = src[i * 4 + 0];
+					rgba[i * 4 + 3] = 255;
+				}
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, mipW, mipH, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+							 rgba.data());
+			}
 			else
 			{
 				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, mipW, mipH, 0, GL_BGRA, GL_UNSIGNED_BYTE, data);
 			}
+			// A rejected upload (size/format/out of memory) must not report
+			// success: the facade keeps the texture dirty for a retry.
+			const bool uploaded = !CheckGLError("UploadTextureLevel");
+			NoteUploadResult(texture, *slot, uploaded);
+			return uploaded;
 		}
 
-		void GLRenderBackend::FinalizeTexture(RenderHandle texture, uint32_t maxLevel)
+		bool GLRenderBackend::FinalizeTexture(RenderHandle texture, uint32_t maxLevel)
 		{
 			ResourceSlot* slot = Lookup(texture, ResourceKind::Texture);
-			if (!slot || !slot->glName) return;
+			if (!slot || !slot->glName)
+			{
+				if (slot) NoteUploadResult(texture, *slot, false);
+				return false;
+			}
+			DrainGLErrors("FinalizeTexture");
 
 			glBindTexture(GL_TEXTURE_2D, slot->glName);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)maxLevel);
@@ -955,12 +1194,28 @@ namespace eterbase
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			const bool finalized = !CheckGLError("FinalizeTexture");
+			NoteUploadResult(texture, *slot, finalized);
+			return finalized;
 		}
 
 		void GLRenderBackend::EnsureFramebuffer()
 		{
 			if (!m_framebuffer)
 				glGenFramebuffers(1, &m_framebuffer);
+		}
+
+		void GLRenderBackend::EnsureDefaultFramebuffer()
+		{
+			// The default render target is the framebuffer that was bound when the
+			// backend first ran: 0 for a window context, the harness FBO for the
+			// headless EGL surface. Capturing it keeps BindDefaultRenderTarget()
+			// restoring the real default target in both environments.
+			if (m_defaultCaptured) return;
+			m_defaultCaptured = true;
+			GLint binding = 0;
+			glGetIntegerv(GL_FRAMEBUFFER_BINDING, &binding);
+			m_defaultFramebuffer = binding > 0 ? (uint32_t)binding : 0;
 		}
 
 		uintptr_t GLRenderBackend::GetNativeTexture(RenderHandle texture)
@@ -971,11 +1226,19 @@ namespace eterbase
 
 		void GLRenderBackend::BindDefaultRenderTarget()
 		{
-			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			EnsureDefaultFramebuffer();
+			m_targetNoop = false;
+			m_targetFailed = false;
+			m_colorTargetFailed = false;
+			m_boundColor = RenderHandle{0, 0};
+			m_boundColorWidth = m_boundColorHeight = 0;
+			m_boundDepthWidth = m_boundDepthHeight = 0;
+			glBindFramebuffer(GL_FRAMEBUFFER, m_defaultFramebuffer);
 		}
 
 		void GLRenderBackend::BindRenderTarget(RenderHandle colorTexture)
 		{
+			EnsureDefaultFramebuffer();
 			ResourceSlot* slot = Lookup(colorTexture, ResourceKind::Texture);
 			if (!slot)
 			{
@@ -983,31 +1246,100 @@ namespace eterbase
 				return;
 			}
 
+			m_boundColor = colorTexture;
+			if (slot->uploadFailed)
+			{
+				// A recognised texture whose allocation/upload failed: the
+				// target is invalid (not the intentional storage-less no-op
+				// and not the default target). Clear/Draw return false and
+				// leave every framebuffer untouched; the invalid colour state
+				// persists across depth binds until a successful colour rebind
+				m_targetFailed = false;
+				m_colorTargetFailed = true;
+				m_targetNoop = false;
+				return;
+			}
+
 			EnsureFramebuffer();
+			m_targetFailed = false;
+			m_colorTargetFailed = false;
+			m_targetNoop = slot->glName == 0; // no storage yet: documented no-op target
+			m_boundColorWidth = slot->width;
+			m_boundColorHeight = slot->height;
+			m_boundDepthWidth = 0;
+			m_boundDepthHeight = 0;
 			glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, slot->glName, 0);
+			RefreshTargetValidity();
+		}
+
+		// An attachment set that makes the FBO incomplete (e.g. colour/depth
+		// size mismatch) is a real target setup failure: Clear/Draw
+		// return false instead of dropping the operation.
+		void GLRenderBackend::RefreshTargetValidity()
+		{
+			if (m_targetNoop)
+			{
+				m_targetFailed = false;
+				return;
+			}
+			m_targetFailed = glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE;
+			if (!m_targetFailed && m_boundColorWidth && m_boundDepthWidth &&
+				(m_boundColorWidth != m_boundDepthWidth || m_boundColorHeight != m_boundDepthHeight))
+				m_targetFailed = true;
+		}
+
+		// Colour-target invalidity is independent of attachment validity:
+		// m_colorTargetFailed stays set through depth binds and FBO refreshes,
+		// and a bound colour texture whose later upload was refused is invalid
+		// even though its old image may still exist.
+		bool GLRenderBackend::EffectiveTargetFailed()
+		{
+			if (m_colorTargetFailed || m_targetFailed) return true;
+			const ResourceSlot* slot = Lookup(m_boundColor, ResourceKind::Texture);
+			if (slot && slot->uploadFailed)
+			{
+				m_colorTargetFailed = true;
+				return true;
+			}
+			return false;
+		}
+
+		void GLRenderBackend::NoteUploadResult(RenderHandle texture, ResourceSlot& slot, bool ok)
+		{
+			slot.uploadFailed = !ok;
+			if (!ok && m_boundColor.id == texture.id && m_boundColor.generation == texture.generation)
+				m_colorTargetFailed = true;
 		}
 
 		void GLRenderBackend::BindDepthStencil(RenderHandle depthStencil)
 		{
+			EnsureDefaultFramebuffer();
 			ResourceSlot* slot = Lookup(depthStencil, ResourceKind::DepthStencil);
 			if (!slot) return;
 
 			EnsureFramebuffer();
+			m_boundDepthWidth = slot->width;
+			m_boundDepthHeight = slot->height;
 			glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, slot->glName);
+			RefreshTargetValidity();
 		}
 
 		void GLRenderBackend::BindDepthTexture(RenderHandle depthTexture)
 		{
+			EnsureDefaultFramebuffer();
 			ResourceSlot* slot = Lookup(depthTexture, ResourceKind::DepthTexture);
 			if (!slot) return;
 
 			EnsureFramebuffer();
+			m_boundDepthWidth = slot->width;
+			m_boundDepthHeight = slot->height;
 			glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, slot->glName, 0);
+			RefreshTargetValidity();
 		}
 
 		bool GLRenderBackend::EnsureDepthOfFieldProgram()
@@ -1016,77 +1348,26 @@ namespace eterbase
 			if (m_dofProgramTried) return false;
 			m_dofProgramTried = true;
 
-			static const char* s_vertexSource = R"GLSL(#version 120
-void main()
-{
-	gl_Position = gl_Vertex;
-	gl_TexCoord[0] = gl_MultiTexCoord0;
-}
-)GLSL";
-
-			static const char* s_fragmentSource = R"GLSL(#version 120
-uniform sampler2D uScene;
-uniform sampler2D uDepth;
-uniform vec2 uTexel;
-uniform float uNear;
-uniform float uFar;
-uniform float uFocus;
-uniform float uRange;
-uniform float uBlur;
-
-float LinearDepth(float d)
-{
-	return (uNear * uFar) / (uFar - d * (uFar - uNear));
-}
-
-void main()
-{
-	vec2 uv = gl_TexCoord[0].xy;
-	float viewZ = LinearDepth(texture2D(uDepth, uv).r);
-	float coc = clamp((abs(viewZ - uFocus) - uRange) / max(uRange, 1.0), 0.0, 1.0);
-	coc = coc * coc * (3.0 - 2.0 * coc);
-	vec3 color = texture2D(uScene, uv).rgb;
-
-	if (coc > 0.001 && uBlur > 0.001)
-	{
-		vec2 offset = uTexel * (coc * uBlur);
-		vec3 accum = color;
-		float weight = 1.0;
-
-		accum += texture2D(uScene, uv + vec2(0.5, 0.0) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.25, 0.433) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(-0.25, 0.433) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(-0.5, 0.0) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(-0.25, -0.433) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.25, -0.433) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.866, 0.5) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.0, 1.0) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(-0.866, 0.5) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(-0.866, -0.5) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.0, -1.0) * offset).rgb;
-		weight += 1.0;
-		accum += texture2D(uScene, uv + vec2(0.866, -0.5) * offset).rgb;
-		weight += 1.0;
-
-		color = accum / weight;
-	}
-
-	gl_FragColor = vec4(color, 1.0);
-}
-)GLSL";
+			// Shader sources live in backends/gl/shaders and are resolved by
+			// Neoeter::LoadShaderSource (see docs/shaders.md).
+			std::string vertexSource;
+			std::string fragmentSource;
+			std::string shaderError;
+			if (!Neoeter::LoadShaderSource("gl/dof.vert", &vertexSource, &shaderError))
+			{
+				std::fprintf(stderr, "[GL] DOF vertex shader: %s\n", shaderError.c_str());
+				return false;
+			}
+			if (!Neoeter::LoadShaderSource("gl/dof.frag", &fragmentSource, &shaderError))
+			{
+				std::fprintf(stderr, "[GL] DOF fragment shader: %s\n", shaderError.c_str());
+				return false;
+			}
+			const char* vertexSourcePtr = vertexSource.c_str();
+			const char* fragmentSourcePtr = fragmentSource.c_str();
 
 			GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
-			glShaderSource(vertexShader, 1, &s_vertexSource, nullptr);
+			glShaderSource(vertexShader, 1, &vertexSourcePtr, nullptr);
 			glCompileShader(vertexShader);
 
 			GLint compiled = 0;
@@ -1101,7 +1382,7 @@ void main()
 			}
 
 			GLuint fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
-			glShaderSource(fragmentShader, 1, &s_fragmentSource, nullptr);
+			glShaderSource(fragmentShader, 1, &fragmentSourcePtr, nullptr);
 			glCompileShader(fragmentShader);
 			glGetShaderiv(fragmentShader, GL_COMPILE_STATUS, &compiled);
 			if (!compiled)
@@ -1144,11 +1425,103 @@ void main()
 			return true;
 		}
 
+		bool GLRenderBackend::EnsureCombineProgram()
+		{
+			// Test hook: OPENMT2_GL_COMBINE_FAIL=1 makes the combiner program
+			// unavailable so a CTest can prove the draw fails honestly instead
+			// of silently skipping the D3DTOP combines.
+			const char* forceFail = std::getenv("OPENMT2_GL_COMBINE_FAIL");
+			if (forceFail && forceFail[0] == '1')
+			{
+				if (!m_combineFailureLogged)
+				{
+					m_combineFailureLogged = true;
+					std::fprintf(stderr, "[gl] combine program unavailable (forced by OPENMT2_GL_COMBINE_FAIL)\n");
+				}
+				return false;
+			}
+			if (m_combineProgram) return true;
+			if (m_combineProgramTried) return false;
+			m_combineProgramTried = true;
+
+			// Fragment source lives in backends/gl/shaders and is resolved by
+			// Neoeter::LoadShaderSource (see docs/shaders.md).
+			std::string fragmentSource;
+			std::string shaderError;
+			if (!Neoeter::LoadShaderSource("gl/combine.frag", &fragmentSource, &shaderError))
+			{
+				std::fprintf(stderr, "[gl] combine shader: %s\n", shaderError.c_str());
+				return false;
+			}
+			const char* sourcePtr = fragmentSource.c_str();
+
+			GLuint shader = glCreateShader(GL_FRAGMENT_SHADER);
+			glShaderSource(shader, 1, &sourcePtr, nullptr);
+			glCompileShader(shader);
+			GLint compiled = 0;
+			glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+			if (!compiled)
+			{
+				char log[1024] = {};
+				glGetShaderInfoLog(shader, (GLsizei)sizeof(log), nullptr, log);
+				std::fprintf(stderr, "[gl] combine shader: %s\n", log);
+				glDeleteShader(shader);
+				return false;
+			}
+
+			GLuint program = glCreateProgram();
+			glAttachShader(program, shader);
+			glLinkProgram(program);
+			glDeleteShader(shader);
+			GLint linked = 0;
+			glGetProgramiv(program, GL_LINK_STATUS, &linked);
+			if (!linked)
+			{
+				char log[1024] = {};
+				glGetProgramInfoLog(program, (GLsizei)sizeof(log), nullptr, log);
+				std::fprintf(stderr, "[gl] combine program: %s\n", log);
+				glDeleteProgram(program);
+				return false;
+			}
+
+			m_combineProgram = program;
+			m_cStage0C = glGetUniformLocation(program, "uStage0C");
+			m_cStage0A = glGetUniformLocation(program, "uStage0A");
+			m_cStage1C = glGetUniformLocation(program, "uStage1C");
+			m_cStage1A = glGetUniformLocation(program, "uStage1A");
+			m_cTexFactor = glGetUniformLocation(program, "uTexFactor");
+			m_cTex0 = glGetUniformLocation(program, "uTex0");
+			m_cTex1 = glGetUniformLocation(program, "uTex1");
+			m_cFogColor = glGetUniformLocation(program, "uFogColor");
+			m_cFogParams = glGetUniformLocation(program, "uFogParams");
+			m_cProjInv = glGetUniformLocation(program, "uProjInv");
+			m_cViewport = glGetUniformLocation(program, "uViewport");
+			m_cFogRange = glGetUniformLocation(program, "uFogRange");
+			m_cDepthZeroToOne = glGetUniformLocation(program, "uDepthZeroToOne");
+			// Clip depth mode: the client and the harness enable
+			// ARB_clip_control ZERO_TO_ONE (D3D-style depth). Query the
+			// current mode; unsupported contexts leave the GL default.
+			GLint clipDepthMode = 0x935E; // GL_NEGATIVE_ONE_TO_ONE
+			DrainGLErrors("EnsureCombineProgram/clip");
+			glGetIntegerv(0x935D /* GL_CLIP_DEPTH_MODE */, &clipDepthMode);
+			if (glGetError() != GL_NO_ERROR)
+				clipDepthMode = 0x935E;
+			m_depthZeroToOne = clipDepthMode == 0x935F; // GL_ZERO_TO_ONE
+			glUseProgram(program);
+			glUniform1i(m_cTex0, 0);
+			glUniform1i(m_cTex1, 1);
+			glUseProgram(0);
+			return true;
+		}
+
 		bool GLRenderBackend::PostProcessDepthOfField(RenderHandle colorTexture, RenderHandle depthTexture,
 													  const DepthOfFieldParams& params,
 													  uint32_t width, uint32_t height)
 		{
+			if (EffectiveTargetFailed()) return false;
+			EnsureDefaultFramebuffer();
 			if (!EnsureDepthOfFieldProgram()) return false;
+			DrainGLErrors("PostProcessDepthOfField");
 
 			const ResourceSlot* color = Lookup(colorTexture, ResourceKind::Texture);
 			const ResourceSlot* depth = Lookup(depthTexture, ResourceKind::DepthTexture);
@@ -1166,6 +1539,10 @@ void main()
 			glActiveTexture(GL_TEXTURE1);
 			glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture1);
 
+			GLfloat previousTextureMatrix[16];
+			glMatrixMode(GL_TEXTURE);
+			glGetFloatv(GL_TEXTURE_MATRIX, previousTextureMatrix);
+
 			glPushAttrib(GL_ALL_ATTRIB_BITS);
 			glMatrixMode(GL_PROJECTION);
 			glPushMatrix();
@@ -1174,7 +1551,6 @@ void main()
 			glPushMatrix();
 			glLoadIdentity();
 			glMatrixMode(GL_TEXTURE);
-			glPushMatrix();
 			glLoadIdentity();
 			glMatrixMode(GL_MODELVIEW);
 
@@ -1191,6 +1567,16 @@ void main()
 			glViewport(0, 0, (GLsizei)width, (GLsizei)height);
 
 			glUseProgram(m_dofProgram);
+#if !defined(_WIN32)
+			// The DOF program configures filtering through texture-object
+			// parameters; a sampler object left bound from a previous stage draw
+			// would override them.
+			if (m_samplerObjects)
+			{
+				glBindSampler(0, 0);
+				glBindSampler(1, 0);
+			}
+#endif
 
 			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_2D, color->glName);
@@ -1233,7 +1619,7 @@ void main()
 			glActiveTexture((GLenum)previousActiveTexture);
 
 			glMatrixMode(GL_TEXTURE);
-			glPopMatrix();
+			glLoadMatrixf(previousTextureMatrix);
 			glMatrixMode(GL_MODELVIEW);
 			glPopMatrix();
 			glMatrixMode(GL_PROJECTION);
@@ -1241,16 +1627,44 @@ void main()
 			glMatrixMode(GL_MODELVIEW);
 
 			glPopAttrib();
-			return true;
+			return !CheckGLError("PostProcessDepthOfField");
 		}
 
 		void GLRenderBackend::SetViewport(int32_t x, int32_t y, uint32_t width, uint32_t height)
 		{
+			m_viewportX = x;
+			m_viewportY = y;
+			m_viewportW = width;
+			m_viewportH = height;
 			glViewport(x, y, (GLsizei)width, (GLsizei)height);
 		}
 
-		void GLRenderBackend::Clear(uint32_t flags, uint32_t color, float z, uint32_t stencil)
+		bool GLRenderBackend::Clear(uint32_t flags, uint32_t color, float z, uint32_t stencil)
 		{
+			// Drain errors raised by earlier calls first, so the check below
+			// reports only what this clear raised.
+			DrainGLErrors("Clear");
+			EnsureDefaultFramebuffer();
+			if (EffectiveTargetFailed())
+				return false;
+			// Bound target has no storage: the clear is a documented no-op.
+			if (m_targetNoop)
+				return true;
+			// The seam promises a full-target clear, like D3D9's: the scissor
+			// rectangle and the colour/depth write masks do not restrict it.
+			// glClear honours all three and ApplyState leaves them active, so
+			// the scissor test is switched off and the write masks opened for
+			// the clear; the saved state is restored before returning so the
+			// draw state from the last ApplyState is still in effect.
+			const GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+			GLboolean colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+			glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+			const bool colorMaskOpen = colorMask[0] && colorMask[1] && colorMask[2] && colorMask[3];
+			GLboolean depthMask = GL_TRUE;
+			glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+			if (scissorEnabled)
+				glDisable(GL_SCISSOR_TEST);
+
 			GLbitfield mask = 0;
 			if (flags & D3DCLEAR_TARGET)
 			{
@@ -1263,38 +1677,58 @@ void main()
 			}
 			if (flags & D3DCLEAR_ZBUFFER)
 			{
-				glDepthMask(GL_TRUE);
+				if (!depthMask)
+					glDepthMask(GL_TRUE);
 				glClearDepth(z);
 				mask |= GL_DEPTH_BUFFER_BIT;
 			}
 			if (flags & D3DCLEAR_STENCIL)
 			{
+				// No stencil attachment exists (depth16): documented no-op.
 				glClearStencil((GLint)stencil);
 				mask |= GL_STENCIL_BUFFER_BIT;
 			}
 			if (mask)
 			{
+				if (!colorMaskOpen && (mask & GL_COLOR_BUFFER_BIT))
+					glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 				glClear(mask);
 			}
+			// Restore the raster state saved above.
+			if (!colorMaskOpen && (mask & GL_COLOR_BUFFER_BIT))
+				glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+			if ((mask & GL_DEPTH_BUFFER_BIT) && !depthMask)
+				glDepthMask(GL_FALSE);
+			if (scissorEnabled)
+				glEnable(GL_SCISSOR_TEST);
+			return !CheckGLError("Clear");
 		}
 
-		void GLRenderBackend::BeginFrame()
+		bool GLRenderBackend::BeginFrame()
 		{
+			EnsureDefaultFramebuffer();
 			// Frame boundaries stay with the window layer until the swapchain
 			// abstraction lands (plan §4.4 item 4); the seam still exposes the hook
 			// so the façade's BeginScene/EndScene have a single owner.
 			gs_lightCache.valid = false;
+			return true;
 		}
 
-		void GLRenderBackend::Present()
+		bool GLRenderBackend::Present()
 		{
 			// Presentation is SDL_GL_SwapWindow in EterLib (GrpScreen.cpp); the GL
 			// backend does not own the swapchain yet.
+			return true;
 		}
 
 		void GLRenderBackend::BindStageTexture(uint32_t stage, RenderHandle texture)
 		{
-			if (stage >= kRenderMaxTextureStages) return;
+			// Stages 2-7 are not applied by this backend (kAppliedStages = 2;
+			// the client and the engine only ever use stages 0-1). Binding a
+			// texture there must not enable the GL texture unit, otherwise the
+			// fixed-function pipeline samples it with the default MODULATE env
+			// while the D3D9 stage is DISABLED (pinned by test_render_pins).
+			if (stage >= kAppliedStages) return;
 
 			ResourceSlot* slot = Lookup(texture, ResourceKind::Texture);
 			glActiveTexture(GL_TEXTURE0 + stage);
@@ -1312,6 +1746,32 @@ void main()
 
 		void GLRenderBackend::ApplyState(const RenderState& state)
 		{
+			// Void seam entry point: a state that cannot be established (the
+			// combine shader is required but unavailable) is reported by the
+			// Draw() that would have used it.
+			(void)ApplyStateChecked(state);
+		}
+
+		bool GLRenderBackend::ApplyStateChecked(const RenderState& state)
+		{
+			EnsureDefaultFramebuffer();
+			EnsureSamplerObjects();
+			// Texture units above the two applied stages stay disabled: nothing
+			// else in the backend enables them (BindStageTexture rejects
+			// stage >= kAppliedStages), so this runs once per process.
+			static bool s_unusedUnitsDisabled = false;
+			if (!s_unusedUnitsDisabled)
+			{
+				s_unusedUnitsDisabled = true;
+				for (uint32_t stage = kAppliedStages; stage < kRenderMaxTextureStages; ++stage)
+				{
+					glActiveTexture(GL_TEXTURE0 + stage);
+					glDisable(GL_TEXTURE_2D);
+					glDisable(GL_TEXTURE_GEN_S);
+					glDisable(GL_TEXTURE_GEN_T);
+				}
+				glActiveTexture(GL_TEXTURE0);
+			}
 			// 1. Matrix Setup
 			// When rendering into an FBO we flip the clip-space Y axis. Direct3D render
 			// targets store row 0 at the top, while OpenGL stores the bottom row first;
@@ -1414,10 +1874,24 @@ void main()
 			// shadow passes. GL's fixed-function fog uses the eye-space depth as the fog
 			// coordinate, which matches D3D's non-range vertex fog closely enough.
 			const DWORD fogMode = (state.fogTableMode != D3DFOG_NONE) ? state.fogTableMode : state.fogVertexMode;
-			if (state.fogEnable && isPerspective && fogMode != D3DFOG_NONE &&
-				(fogMode != D3DFOG_LINEAR || state.fogEnd > state.fogStart))
+			const bool fogActive = state.fogEnable && isPerspective && fogMode != D3DFOG_NONE &&
+				(fogMode != D3DFOG_LINEAR || state.fogEnd > state.fogStart);
+			// Fog state handed to the combiner shader: the fixed-function fog
+			// stage does not run while a fragment shader is active, so the
+			// shader evaluates the same three modes from these uniforms.
+			const float fogModeCode = !fogActive ? 0.0f
+				: (fogMode == D3DFOG_LINEAR) ? 1.0f
+				: (fogMode == D3DFOG_EXP) ? 2.0f
+				: 3.0f;
+			if (fogActive)
 			{
 				glEnable(GL_FOG);
+				// D3D9 RANGEFOGENABLE applies to vertex fog only: the fog
+				// coordinate is the eye-space distance (per-vertex array set
+				// up in Draw) instead of the fragment depth.
+				const bool rangeFog = state.rangeFogEnable && state.fogTableMode == D3DFOG_NONE;
+				glFogi(0x8450 /* GL_FOG_COORD_SRC */, rangeFog ? 0x8451 /* GL_FOG_COORD */
+															  : 0x8452 /* GL_FRAGMENT_DEPTH */);
 				const GLfloat fogColor[4] = {
 					((state.fogColor >> 16) & 0xFF) / 255.0f,
 					((state.fogColor >> 8) & 0xFF) / 255.0f,
@@ -1463,6 +1937,25 @@ void main()
 				glCullFace((state.cullMode == D3DCULL_CW) ? GL_FRONT : GL_BACK);
 			}
 
+			// 6b. Scissor (D3DRS_SCISSORTESTENABLE + SetScissorRect)
+			if (state.scissorTest)
+			{
+				glEnable(GL_SCISSOR_TEST);
+				glScissor((GLint)state.scissor[0], (GLint)state.scissor[1],
+						  (GLsizei)(state.scissor[2] > 0 ? state.scissor[2] : 0),
+						  (GLsizei)(state.scissor[3] > 0 ? state.scissor[3] : 0));
+			}
+			else
+			{
+				glDisable(GL_SCISSOR_TEST);
+			}
+
+			// 6c. Colour write mask (D3DRS_COLORWRITEENABLE)
+			glColorMask((state.colorWriteEnable & 1u) ? GL_TRUE : GL_FALSE,
+						(state.colorWriteEnable & 2u) ? GL_TRUE : GL_FALSE,
+						(state.colorWriteEnable & 4u) ? GL_TRUE : GL_FALSE,
+						(state.colorWriteEnable & 8u) ? GL_TRUE : GL_FALSE);
+
 			// 7. Fill Mode
 			if (state.fillMode == D3DFILL_WIREFRAME)
 			{
@@ -1484,6 +1977,18 @@ void main()
 				((state.textureFactor >> 8) & 0xFF) / 255.0f,
 				(state.textureFactor & 0xFF) / 255.0f,
 				((state.textureFactor >> 24) & 0xFF) / 255.0f};
+
+			bool stageActive[2] = {false, false};
+			bool needsCombineShader = false;
+			for (uint32_t stage = 0; stage < kAppliedStages; ++stage)
+			{
+				const RenderState::TextureStage& ss = state.stages[stage];
+				const ResourceSlot* texture = Lookup(state.textures[stage], ResourceKind::Texture);
+				stageActive[stage] = texture && texture->glName &&
+									 !(ss.colorOp == D3DTOP_DISABLE && ss.alphaOp == D3DTOP_DISABLE);
+				if (stageActive[stage] && !IsFixedColorOpExact(ss.colorOp))
+					needsCombineShader = true;
+			}
 
 			bool needsNormalize = ShouldUseLighting(state);
 			for (uint32_t stage = 0; stage < kAppliedStages; ++stage)
@@ -1519,6 +2024,9 @@ void main()
 				{
 					glBindTexture(GL_TEXTURE_2D, 0);
 					glDisable(GL_TEXTURE_2D);
+				#if !defined(_WIN32)
+					if (m_samplerObjects) glBindSampler(stage, 0);
+				#endif
 					glDisable(GL_TEXTURE_GEN_S);
 					glDisable(GL_TEXTURE_GEN_T);
 					glMatrixMode(GL_TEXTURE);
@@ -1533,60 +2041,66 @@ void main()
 				// Texture factor (D3DTA_TFACTOR maps to GL_CONSTANT)
 				glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, texFactor);
 
-				// Fixed-function combine emulation (color + alpha)
-				SetStageColorCombine(ss.colorOp, ss.colorArg1, ss.colorArg2);
-				SetStageAlphaCombine(ss.alphaOp, ss.alphaArg1, ss.alphaArg2);
+				// Fixed-function combine emulation (color + alpha). In the
+				// fragment-shader path the combine is evaluated from uniforms.
+				if (!needsCombineShader)
+				{
+					SetStageColorCombine(ss.colorOp, ss.colorArg0, ss.colorArg1, ss.colorArg2);
+					SetStageAlphaCombine(ss.alphaOp, ss.alphaArg1, ss.alphaArg2);
+				}
 
-				// Apply texture sampler states
+				// Apply texture sampler states. Sampler objects (ARB_sampler_objects)
+				// let each stage keep its own wrap/filter state even when the same
+				// texture is bound to both units; the texture-object path remains the
+				// fallback when the extension is absent.
 				const bool hasMips = state.textureHasMips[stage];
-				if (sampler.addressU == D3DTADDRESS_CLAMP)
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-				}
-				else if (sampler.addressU == D3DTADDRESS_BORDER)
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
-				}
-				else
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-				}
-				if (sampler.addressV == D3DTADDRESS_CLAMP)
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-				}
-				else if (sampler.addressV == D3DTADDRESS_BORDER)
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-				}
-				else
-				{
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-				}
-				if (sampler.addressU == D3DTADDRESS_BORDER ||
-					sampler.addressV == D3DTADDRESS_BORDER)
-				{
-					const DWORD c = sampler.borderColor;
-					const GLfloat border[4] = {
-						((c >> 16) & 0xFF) / 255.0f,
-						((c >> 8) & 0xFF) / 255.0f,
-						(c & 0xFF) / 255.0f,
-						((c >> 24) & 0xFF) / 255.0f};
-					glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
-				}
-
-				GLint mag = (sampler.magFilter == D3DTEXF_POINT) ? GL_NEAREST : GL_LINEAR;
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
-
+				GLint wrapS = GL_REPEAT;
+				if (sampler.addressU == D3DTADDRESS_CLAMP) wrapS = GL_CLAMP_TO_EDGE;
+				else if (sampler.addressU == D3DTADDRESS_BORDER) wrapS = GL_CLAMP_TO_BORDER;
+				else if (sampler.addressU == D3DTADDRESS_MIRROR) wrapS = 0x8370; // GL_MIRRORED_REPEAT
+				else if (sampler.addressU == D3DTADDRESS_MIRRORONCE)
+					wrapS = m_mirrorClampSupported ? 0x8743 /* GL_MIRROR_CLAMP_TO_EDGE */ : GL_CLAMP_TO_EDGE;
+				GLint wrapT = GL_REPEAT;
+				if (sampler.addressV == D3DTADDRESS_CLAMP) wrapT = GL_CLAMP_TO_EDGE;
+				else if (sampler.addressV == D3DTADDRESS_BORDER) wrapT = GL_CLAMP_TO_BORDER;
+				else if (sampler.addressV == D3DTADDRESS_MIRROR) wrapT = 0x8370; // GL_MIRRORED_REPEAT
+				else if (sampler.addressV == D3DTADDRESS_MIRRORONCE)
+					wrapT = m_mirrorClampSupported ? 0x8743 /* GL_MIRROR_CLAMP_TO_EDGE */ : GL_CLAMP_TO_EDGE;
+				const GLint mag = (sampler.magFilter == D3DTEXF_POINT) ? GL_NEAREST : GL_LINEAR;
+				GLint min;
 				if (hasMips)
+					min = (sampler.minFilter == D3DTEXF_POINT) ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR;
+				else
+					min = (sampler.minFilter == D3DTEXF_POINT) ? GL_NEAREST : GL_LINEAR;
+				const bool border = sampler.addressU == D3DTADDRESS_BORDER ||
+									sampler.addressV == D3DTADDRESS_BORDER;
+				const DWORD c = sampler.borderColor;
+				const GLfloat borderColor[4] = {
+					((c >> 16) & 0xFF) / 255.0f,
+					((c >> 8) & 0xFF) / 255.0f,
+					(c & 0xFF) / 255.0f,
+					((c >> 24) & 0xFF) / 255.0f};
+				if (m_samplerObjects)
 				{
-					GLint min = (sampler.minFilter == D3DTEXF_POINT) ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR;
-					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+#if !defined(_WIN32)
+					const GLuint smp = m_sampler[stage];
+					glBindSampler(stage, smp);
+					glSamplerParameteri(smp, GL_TEXTURE_WRAP_S, wrapS);
+					glSamplerParameteri(smp, GL_TEXTURE_WRAP_T, wrapT);
+					glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, mag);
+					glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, min);
+					if (border)
+						glSamplerParameterfv(smp, GL_TEXTURE_BORDER_COLOR, borderColor);
+#endif
 				}
 				else
 				{
-					GLint min = (sampler.minFilter == D3DTEXF_POINT) ? GL_NEAREST : GL_LINEAR;
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+					if (border)
+						glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, borderColor);
 				}
 
 				// Texture coordinate generation / texture matrix.
@@ -1654,18 +2168,101 @@ void main()
 				}
 			}
 			glActiveTexture(GL_TEXTURE0);
+
+			if (needsCombineShader)
+			{
+				if (!EnsureCombineProgram())
+				{
+					// Honest failure: without the combiner program the
+					// D3DTOP operations GL_COMBINE cannot express would be
+					// skipped while program 0 renders the raw texel.
+					if (!m_combineFailureLogged)
+					{
+						m_combineFailureLogged = true;
+						std::fprintf(stderr, "[gl] draw blocked: combine shader unavailable\n");
+					}
+					glUseProgram(0);
+					return false;
+				}
+				const RenderState::TextureStage& ss0 = state.stages[0];
+				const RenderState::TextureStage& ss1 = state.stages[1];
+				const GLfloat stage0C[4] = {(GLfloat)ss0.colorOp, (GLfloat)ss0.colorArg0,
+											(GLfloat)ss0.colorArg1, (GLfloat)ss0.colorArg2};
+				const GLfloat stage0A[4] = {(GLfloat)ss0.alphaOp, (GLfloat)ss0.alphaArg1,
+											(GLfloat)ss0.alphaArg2, stageActive[0] ? 1.0f : 0.0f};
+				const GLfloat stage1C[4] = {(GLfloat)ss1.colorOp, (GLfloat)ss1.colorArg0,
+											(GLfloat)ss1.colorArg1, (GLfloat)ss1.colorArg2};
+				const GLfloat stage1A[4] = {(GLfloat)ss1.alphaOp, (GLfloat)ss1.alphaArg1,
+											(GLfloat)ss1.alphaArg2, stageActive[1] ? 1.0f : 0.0f};
+				const GLfloat fogColor[4] = {
+					((state.fogColor >> 16) & 0xFF) / 255.0f,
+					((state.fogColor >> 8) & 0xFF) / 255.0f,
+					(state.fogColor & 0xFF) / 255.0f,
+					((state.fogColor >> 24) & 0xFF) / 255.0f};
+				const GLfloat fogParams[4] = {state.fogStart, state.fogEnd, state.fogDensity, fogModeCode};
+				glUseProgram(m_combineProgram);
+				glUniform4fv(m_cStage0C, 1, stage0C);
+				glUniform4fv(m_cStage0A, 1, stage0A);
+				glUniform4fv(m_cStage1C, 1, stage1C);
+				glUniform4fv(m_cStage1A, 1, stage1A);
+				glUniform4fv(m_cTexFactor, 1, texFactor);
+				glUniform4fv(m_cFogColor, 1, fogColor);
+				glUniform4fv(m_cFogParams, 1, fogParams);
+				GLfloat currentProj[16];
+				glGetFloatv(GL_PROJECTION_MATRIX, currentProj);
+				D3DXMATRIX projMat;
+				std::memcpy(&projMat, currentProj, sizeof(projMat));
+				D3DXMATRIX invProj;
+				GLfloat invProjData[16] = {};
+				if (D3DXMatrixInverse(&invProj, nullptr, &projMat))
+				{
+					std::memcpy(invProjData, &invProj, sizeof(invProjData));
+					glUniformMatrix4fv(m_cProjInv, 1, GL_FALSE, invProjData);
+				}
+				const float vpW = m_viewportW ? (float)m_viewportW : (float)state.viewportWidth;
+				const float vpH = m_viewportH ? (float)m_viewportH : (float)state.viewportHeight;
+				glUniform4f(m_cViewport, (float)m_viewportX, (float)m_viewportY, vpW, vpH);
+				const bool rangeFogShader = state.rangeFogEnable && state.fogTableMode == D3DFOG_NONE;
+				glUniform1f(m_cFogRange, rangeFogShader ? 1.0f : 0.0f);
+				glUniform1f(m_cDepthZeroToOne, m_depthZeroToOne ? 1.0f : 0.0f);
+			}
+			else
+			{
+				glUseProgram(0);
+			}
+			return true;
 		}
 
-		void GLRenderBackend::Draw(const DrawCall& call)
+		bool GLRenderBackend::Draw(const DrawCall& call)
 		{
-			auto drawWithState = [this, &call](const RenderState& state, bool writeAlpha)
+			auto drawWithState = [this, &call](const RenderState& state, bool writeAlpha) -> bool
 			{
-				ApplyState(state);
+				// Invalid bound target (failed allocation): fail the draw
+				// instead of drawing somewhere else.
+				if (EffectiveTargetFailed())
+					return false;
+				// Bound target has no storage: the draw is the documented no-op.
+				if (m_targetNoop)
+					return true;
+				// Drain errors from earlier calls so the result below reports
+				// this draw only.
+				DrainGLErrors("Draw");
+				if (!ApplyStateChecked(state))
+					return false;
 				if (!writeAlpha)
-					glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+				{
+					// Glow pass: destination alpha stays untouched (GL
+					// glColorMask) while the state's RGB write mask applies.
+					glColorMask((state.colorWriteEnable & 1u) ? GL_TRUE : GL_FALSE,
+								(state.colorWriteEnable & 2u) ? GL_TRUE : GL_FALSE,
+								(state.colorWriteEnable & 4u) ? GL_TRUE : GL_FALSE, GL_FALSE);
+				}
 
 				const BYTE* vbData = static_cast<const BYTE*>(call.vertexData);
 				SetupVertexArrays(vbData, call.stride, call.fvf, call.primaryColor);
+				const bool rangeFog = RangeFogActive(state);
+				if (rangeFog)
+					SetupRangeFogVertexArray(call, state);
 
 				const GLenum mode = ToGLPrimitive((D3DPRIMITIVETYPE)call.primitiveType);
 				if (call.indexData)
@@ -1679,9 +2276,11 @@ void main()
 				}
 
 				TeardownVertexArrays(call.fvf);
-
-				if (!writeAlpha)
-					glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+				if (rangeFog)
+					glDisableClientState(0x8457 /* GL_FOG_COORD_ARRAY */);
+				// A failed draw (e.g. a rejected allocation during the state
+				// setup) must not report success.
+				return !CheckGLError("Draw");
 			};
 
 			const ResourceSlot* sphereMap = Lookup(call.state.textures[1], ResourceKind::Texture);
@@ -1689,18 +2288,16 @@ void main()
 									 call.state.stages[1].colorOp == D3DTOP_MODULATEALPHA_ADDCOLOR;
 
 			if (!specularAdd)
-			{
-				drawWithState(call.state, true);
-				return;
-			}
+				return drawWithState(call.state, true);
 
 			RenderState baseState = call.state;
 			baseState.stages[1].colorOp = D3DTOP_DISABLE;
 			baseState.stages[1].alphaOp = D3DTOP_DISABLE;
-			drawWithState(baseState, true);
+			if (!drawWithState(baseState, true))
+				return false;
 
 			if ((call.state.textureFactor >> 24) == 0)
-				return;
+				return true;
 
 			RenderState glowState = call.state;
 			glowState.stages[1].colorOp = D3DTOP_SELECTARG2;
@@ -1713,13 +2310,24 @@ void main()
 			glowState.zWriteEnable = false;
 			if (glowState.zEnable)
 				glowState.zFunc = D3DCMP_LESSEQUAL;
-			drawWithState(glowState, false);
+			return drawWithState(glowState, false);
 		}
 
 		bool GLRenderBackend::Readback(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
 									   uint32_t* outArgb)
 		{
 			if (!outArgb || !width || !height) return false;
+			// The GL error state is sticky: an error raised earlier in the frame
+			// would make a successful readback look failed. Drain it first so the
+			// check below only sees what this call raises.
+			GLenum stale = glGetError();
+			if (stale != GL_NO_ERROR)
+			{
+				// The error belongs to an earlier draw call, not to this read:
+				// report it instead of letting it hide inside the drain.
+				fprintf(stderr, "[gl] Readback: discarded stale GL error 0x%04x before reading\n", stale);
+				while (glGetError() != GL_NO_ERROR) {}
+			}
 			glPixelStorei(GL_PACK_ALIGNMENT, 1);
 			glReadPixels((GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height,
 						 GL_BGRA, GL_UNSIGNED_BYTE, outArgb);
